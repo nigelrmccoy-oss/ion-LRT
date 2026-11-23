@@ -8,6 +8,11 @@
  *
  * Terrain / HUD work should import these wrappers (cachedOverpass,
  * cachedDem, cachedOiwms) rather than calling fetch() directly.
+ *
+ * Overpass: local Ontario server (127.0.0.1:12346) first, then public
+ * mirrors. A failed endpoint is cooled down (loopback for the rest of
+ * the session; public mirrors for 30 s). After 3 missed tiles the
+ * client stops asking the network; cached responses are still served.
  */
 import {
   cacheGet,
@@ -37,6 +42,64 @@ export const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
   'https://overpass.kumi.systems/api/interpreter',
 ] as const;
+
+/** Stop asking the network after this many consecutive failed Overpass tiles. */
+export const OVERPASS_MAX_MISSES = 3;
+const LOCAL_OVERPASS_TIMEOUT_MS = 3_000;
+const PUBLIC_OVERPASS_TIMEOUT_MS = 20_000;
+const LOCAL_COOL_MS = 86_400_000; // rest of the session, like nig-drives
+const PUBLIC_COOL_MS = 30_000;
+
+const overpassCoolUntil = new Map<string, number>();
+let overpassMisses = 0;
+
+export function isLoopbackOverpass(url: string): boolean {
+  return /^https?:\/\/(127\.0\.0\.1|\[::1\]|localhost)[:/]/i.test(url);
+}
+
+export function resetOverpassCooldownForTests(): void {
+  overpassCoolUntil.clear();
+  overpassMisses = 0;
+}
+
+export function overpassMissState(): { misses: number; stopped: boolean } {
+  return { misses: overpassMisses, stopped: overpassMisses >= OVERPASS_MAX_MISSES };
+}
+
+function overpassCoolMs(url: string): number {
+  return isLoopbackOverpass(url) ? LOCAL_COOL_MS : PUBLIC_COOL_MS;
+}
+
+function overpassSignal(url: string, outer?: AbortSignal): AbortSignal {
+  const ms = isLoopbackOverpass(url) ? LOCAL_OVERPASS_TIMEOUT_MS : PUBLIC_OVERPASS_TIMEOUT_MS;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  const abort = () => {
+    clearTimeout(timer);
+    if (!ctrl.signal.aborted) ctrl.abort();
+  };
+  // Clear the timer if this signal is aborted by the caller or the timeout.
+  ctrl.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+  if (outer) {
+    if (outer.aborted) abort();
+    else outer.addEventListener('abort', abort, { once: true });
+  }
+  return ctrl.signal;
+}
+
+async function overpassFromCache(url: string, query: string): Promise<unknown | null> {
+  const rawKey = `POST ${url} ${query}`;
+  const key = await makeCacheKey('overpass', rawKey);
+  const hit = await cacheGet<unknown>(key);
+  if (!hit) return null;
+  const res = responseFromRecord(hit.data);
+  if (!res) return null;
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
 
 const MAX_SLOTS = 4;
 
@@ -176,25 +239,52 @@ function responseFromRecord(data: unknown): Response | null {
 }
 
 export async function cachedOverpass(query: string, endpoints: readonly string[] = OVERPASS_ENDPOINTS, signal?: AbortSignal): Promise<unknown> {
-  let lastErr: unknown = new Error('Overpass: no endpoint tried');
+  // Cache first, even when the network cooldown has stopped further fetches.
   for (const url of endpoints) {
     if (isForbiddenToDiskCache(url)) continue;
+    const cached = await overpassFromCache(url, query);
+    if (cached != null) return cached;
+  }
+
+  if (overpassMisses >= OVERPASS_MAX_MISSES) {
+    throw new Error(`Overpass: stopped after ${overpassMisses} missed tiles`);
+  }
+
+  let lastErr: unknown = new Error('Overpass: no endpoint tried');
+  let attempted = 0;
+  const now = Date.now();
+  for (const url of endpoints) {
+    if (isForbiddenToDiskCache(url)) continue;
+    if (now < (overpassCoolUntil.get(url) ?? 0)) continue;
+    attempted++;
     try {
       const res = await cachedFetch(url, {
         kind: 'overpass',
         method: 'POST',
         body: query,
-        signal,
+        signal: overpassSignal(url, signal),
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
       });
       if (!res.ok) {
         lastErr = new Error(`Overpass ${res.status}`);
+        overpassCoolUntil.set(url, Date.now() + overpassCoolMs(url));
         continue;
       }
-      return await res.json();
+      const json = await res.json();
+      overpassMisses = 0;
+      overpassCoolUntil.delete(url);
+      return json;
     } catch (err) {
       lastErr = err;
+      overpassCoolUntil.set(url, Date.now() + overpassCoolMs(url));
     }
+  }
+  overpassMisses++;
+  if (overpassMisses >= OVERPASS_MAX_MISSES) {
+    throw new Error(`Overpass: stopped after ${overpassMisses} missed tiles`);
+  }
+  if (attempted === 0) {
+    throw new Error('Overpass: all endpoints cooling down');
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }

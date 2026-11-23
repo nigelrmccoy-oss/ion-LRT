@@ -9,6 +9,15 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import {
+  overpass as bakeOverpass,
+  mirrors as bakeMirrors,
+  LOCAL_OVERPASS,
+  PUBLIC_MIRRORS,
+  MAX_MISSES as BAKE_MAX_MISSES,
+  resetOverpassForTests as resetBakeOverpass,
+  overpassMissState as bakeMissState,
+} from './lib-overpass.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -64,8 +73,12 @@ export async function mapCacheTests(assert) {
     cachedFetch,
     cachedDem,
     cachedOiwms,
+    cachedOverpass,
+    OVERPASS_ENDPOINTS,
+    OVERPASS_MAX_MISSES,
     setMapFetchForTests,
     resetMapSlotsForTests,
+    resetOverpassCooldownForTests,
     mapSlotStats,
   } = mod;
   const { planPreload, tilesAround, lonLatToTile, TERRARIUM_URL, OIWMS_TILE_URL } = preloadBundle.mod;
@@ -248,6 +261,118 @@ export async function mapCacheTests(assert) {
       assert('cache. Options line reports size and persistence', /12 tiles/.test(line) && /2\.0 MiB/.test(line) && /16 GB/.test(line) && /persistent/.test(line), line);
     }
 
+    // ----- Overpass: local first, fallback, cooldown, stop after 3 missed tiles -----
+    {
+      assert('cache. Overpass endpoint list starts with the local Ontario server', OVERPASS_ENDPOINTS[0] === 'http://127.0.0.1:12346/api/interpreter');
+      assert('cache. Overpass endpoint list then falls back to public mirrors', OVERPASS_ENDPOINTS.includes('https://overpass-api.de/api/interpreter') && OVERPASS_ENDPOINTS.includes('https://overpass.kumi.systems/api/interpreter'));
+      assert('cache. Overpass miss cap is 3', OVERPASS_MAX_MISSES === 3);
+
+      const mem = createMemoryCache(1_000_000);
+      installCacheForTests(mem);
+      resetOverpassCooldownForTests();
+      resetMapSlotsForTests();
+      const hits = [];
+      setMapFetchForTests(async (url) => {
+        hits.push(url);
+        if (url.includes('127.0.0.1')) return new Response('down', { status: 500 });
+        return new Response(JSON.stringify({ elements: [1] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+      const data = await cachedOverpass('[out:json];out;');
+      assert('cache. Overpass tries the local Ontario server first', hits[0] === 'http://127.0.0.1:12346/api/interpreter', hits.join(' | '));
+      assert('cache. Overpass falls back to a public mirror when local fails', hits.includes('https://overpass-api.de/api/interpreter') && data.elements[0] === 1, hits.join(' | '));
+
+      hits.length = 0;
+      const data2 = await cachedOverpass('[out:json];out 2;');
+      assert('cache. a failed local Overpass is skipped on the next tile (cooldown)', hits.length > 0 && hits[0] !== 'http://127.0.0.1:12346/api/interpreter' && data2.elements[0] === 1, hits.join(' | '));
+      setMapFetchForTests(null);
+      resetOverpassCooldownForTests();
+    }
+
+    {
+      const mem = createMemoryCache(1_000_000);
+      installCacheForTests(mem);
+      resetOverpassCooldownForTests();
+      resetMapSlotsForTests();
+      let fetches = 0;
+      setMapFetchForTests(async () => {
+        fetches++;
+        return new Response('no', { status: 503 });
+      });
+      for (let i = 0; i < 3; i++) {
+        try { await cachedOverpass(`query ${i}`); } catch { /* expected miss */ }
+      }
+      const after3 = fetches;
+      assert('cache. three missed Overpass tiles still attempted the network', after3 >= 3, `fetches=${after3}`);
+      const fetchesBefore = fetches;
+      let threw = '';
+      try { await cachedOverpass('query after stop'); } catch (e) { threw = String(e); }
+      assert('cache. Overpass stops fetching after 3 missed tiles', /stopped after 3 missed tiles/i.test(threw) && fetches === fetchesBefore, `threw=${threw} fetches=${fetches} before=${fetchesBefore}`);
+      setMapFetchForTests(null);
+      resetOverpassCooldownForTests();
+    }
+
+    {
+      const mem = createMemoryCache(1_000_000);
+      installCacheForTests(mem);
+      resetOverpassCooldownForTests();
+      resetMapSlotsForTests();
+      let fetches = 0;
+      setMapFetchForTests(async () => {
+        fetches++;
+        return new Response(JSON.stringify({ elements: [42] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+      const q = '[out:json];node(1);out;';
+      const warm = await cachedOverpass(q);
+      assert('cache. Overpass warm-up stored a tile', warm.elements[0] === 42 && fetches >= 1);
+      resetOverpassCooldownForTests();
+      setMapFetchForTests(async () => {
+        fetches++;
+        return new Response('no', { status: 503 });
+      });
+      for (let i = 0; i < 3; i++) {
+        try { await cachedOverpass('miss ' + i); } catch { /* expected */ }
+      }
+      const nStopped = fetches;
+      const hit = await cachedOverpass(q);
+      assert('cache. cached Overpass is served after the miss cooldown stops the network', hit.elements[0] === 42 && fetches === nStopped, `fetches=${fetches} stoppedAt=${nStopped}`);
+      setMapFetchForTests(null);
+      resetOverpassCooldownForTests();
+    }
+
+    {
+      resetBakeOverpass();
+      const list = bakeMirrors({ OVERPASS_URL: '' });
+      assert('bake Overpass. default list starts with the local Ontario server', list[0] === LOCAL_OVERPASS && list.slice(1).every((u, i) => u === PUBLIC_MIRRORS[i]));
+      const pub = bakeMirrors({ OVERPASS_URL: 'public' });
+      assert('bake Overpass. OVERPASS_URL=public skips the local server', pub[0] !== LOCAL_OVERPASS && pub.length === PUBLIC_MIRRORS.length);
+      const custom = bakeMirrors({ OVERPASS_URL: 'http://127.0.0.1:9999/api/interpreter' });
+      assert('bake Overpass. OVERPASS_URL overrides the local default', custom[0] === 'http://127.0.0.1:9999/api/interpreter');
+      assert('bake Overpass. miss cap is 3', BAKE_MAX_MISSES === 3);
+
+      let fetches = 0;
+      const order = [];
+      const fetchFn = async (url) => {
+        fetches++;
+        order.push(url);
+        return new Response('no', { status: 503, headers: { 'content-type': 'text/plain' } });
+      };
+      for (let i = 0; i < 3; i++) {
+        try { await bakeOverpass(`query ${i}`, { fetchFn, log() {} }); } catch { /* expected */ }
+      }
+      const after = fetches;
+      let threw = '';
+      try { await bakeOverpass('after stop', { fetchFn, log() {} }); } catch (e) { threw = String(e); }
+      assert('bake Overpass. tries local first then public mirrors', order[0] === LOCAL_OVERPASS, order.join(' | '));
+      assert('bake Overpass. stops after 3 missed requests and does not hit the network again', /stopped after 3/i.test(threw) && fetches === after && bakeMissState().stopped, `threw=${threw} fetches=${fetches} after=${after} state=${JSON.stringify(bakeMissState())}`);
+      resetBakeOverpass();
+    }
+
     // ----- Electron disk folder: same LRU + versioned-key rules -----
     {
       const dir = await mkdtemp(path.join(tmpdir(), 'ion-lrt-electron-cache-'));
@@ -288,6 +413,7 @@ export async function mapCacheTests(assert) {
     installCacheForTests(null);
     setMapFetchForTests(null);
     resetMapSlotsForTests();
+    resetOverpassCooldownForTests();
     await cleanup();
     await preloadBundle.cleanup();
     await uiBundle.cleanup();

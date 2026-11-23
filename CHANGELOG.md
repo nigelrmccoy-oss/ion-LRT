@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (local, nigian)
+
+- Map-cache alignment with the shared sim rules: Overpass still prefers the local
+  Ontario server and now cools a failed endpoint, then stops asking the network
+  after 3 missed tiles (cached tiles are still served). Bake scripts use the same
+  local-first path.
+
 ## v1.4.9 — 2026-11-21
 
 - **Driver TCMS + traction-power panel**: cab HUD with speed/limit, ATP/LOS mode, signal and distance,

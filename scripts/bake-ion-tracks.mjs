@@ -16,6 +16,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { overpass } from './lib-overpass.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -170,12 +171,9 @@ if (process.env.REFETCH === '1' || !fs.existsSync(rawFile)) {
   // ION corridor + Waterloo Spur (Elmira) + Guelph Sub (Kitchener–Guelph)
   const bb = '43.40,-80.57,43.61,-80.24';
   const q = `[out:json][timeout:90];(way["railway"="platform"](${bb});relation["railway"="platform"](${bb}););out tags geom;`;
-  const res = await fetch('https://overpass-api.de/api/interpreter', {
-    method: 'POST',
-    headers: { 'User-Agent': 'ion-LRT-sim-bake (github.com/nigelrmccoy-oss/ion-LRT)', 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: 'data=' + encodeURIComponent(q),
-  });
-  fs.writeFileSync(rawFile, await res.text());
+  const { text: rawText, via } = await overpass(q);
+  console.log(`platforms Overpass via ${via}`);
+  fs.writeFileSync(rawFile, rawText);
 }
 const raw = JSON.parse(fs.readFileSync(rawFile, 'utf8'));
 const platforms = [];

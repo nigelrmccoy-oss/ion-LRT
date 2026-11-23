@@ -9,6 +9,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { overpass } from './lib-overpass.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -55,29 +56,10 @@ out body geom;
 `;
 
 async function fetchOverpass() {
-  const urls = [
-    'https://overpass-api.de/api/interpreter',
-    'https://overpass.kumi.systems/api/interpreter',
-  ];
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const url = urls[attempt % urls.length];
-    try {
-      console.log(`Overpass attempt ${attempt + 1}: ${url}`);
-      const res = await fetch(url, {
-        method: 'POST',
-        body: QUERY,
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-      if (!json.elements?.length) throw new Error('empty elements');
-      return json;
-    } catch (err) {
-      console.warn('  failed:', err.message);
-      await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
-    }
-  }
-  throw new Error('Overpass failed after retries');
+  const { json, via } = await overpass(QUERY);
+  if (!json.elements?.length) throw new Error('empty elements');
+  console.log(`Overpass via ${via}: ${json.elements.length} elements`);
+  return json;
 }
 
 function loadTracks() {
