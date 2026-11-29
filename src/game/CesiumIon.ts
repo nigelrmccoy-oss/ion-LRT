@@ -39,63 +39,33 @@ export class CesiumIonImagery {
         this.status = 'error';
         return this.status;
       }
-      const data = (await res.json()) as IonEndpoint & {
-        mapStyle?: string;
-        url?: string;
-        accessToken?: string;
-        imageryProviders?: unknown;
-      };
-      this.endpoint = data;
-      this.tileUrl = this.buildTileUrl(data, token);
-      this.status = this.tileUrl ? 'ready' : 'error';
+      // Asset 2 is Bing Maps Aerial: the endpoint returns a Bing key; resolve the real tile template
+      // from Bing's imagery metadata (as nig-drives SatelliteImagery does). No guessed ion tile paths.
+      const ep = (await res.json()) as { externalType?: string; options?: { url?: string; key?: string; mapStyle?: string } };
+      const o = ep?.options;
+      if (ep?.externalType !== 'BING' || !o?.key || !o.url) {
+        this.status = 'error';
+        return this.status;
+      }
+      const m = await (
+        await fetch(`${o.url}/REST/v1/Imagery/Metadata/Aerial?incl=ImageryProviders&uriScheme=https&key=${encodeURIComponent(o.key)}`)
+      ).json();
+      const r = m?.resourceSets?.[0]?.resources?.[0];
+      if (!r?.imageUrl || !Array.isArray(r.imageUrlSubdomains) || !r.imageUrlSubdomains.length) {
+        this.status = 'error';
+        return this.status;
+      }
+      const tpl = String(r.imageUrl).replace('{culture}', 'en-US');
+      const subs: string[] = r.imageUrlSubdomains;
+      this.endpoint = { url: tpl };
+      this.tileUrl = (x, y, z) => tpl
+        .replace('{subdomain}', subs[(x + y) % subs.length])
+        .replace('{quadkey}', this.quadKey(x, y, z));
+      this.status = 'ready';
     } catch {
       this.status = 'error';
     }
     return this.status;
-  }
-
-  private buildTileUrl(
-    data: IonEndpoint & { url?: string; accessToken?: string },
-    ionToken: string,
-  ): ((x: number, y: number, z: number) => string) | null {
-    // Ion asset 2 typically returns a Bing-style template or authenticated URL root.
-    const root = data.url || '';
-    const at = data.accessToken || ionToken;
-    if (!root && !at) return null;
-
-    // Prefer explicit template with {x}{y}{z} or {quadkey}
-    if (root.includes('{quadkey}') || root.includes('{x}')) {
-      return (x, y, z) => {
-        let u = root;
-        if (u.includes('{quadkey}')) {
-          u = u.replace('{quadkey}', this.quadKey(x, y, z));
-        } else {
-          u = u
-            .replace('{z}', String(z))
-            .replace('{x}', String(x))
-            .replace('{y}', String(y));
-        }
-        if (u.includes('{accessToken}') || u.includes('{access_token}')) {
-          u = u.replace('{accessToken}', at).replace('{access_token}', at);
-        } else if (!u.includes('access_token=') && at) {
-          u += (u.includes('?') ? '&' : '?') + `access_token=${encodeURIComponent(at)}`;
-        }
-        return u;
-      };
-    }
-
-    // Fallback: Cesium Ion REST tile proxy for asset 2 (XYZ)
-    // https://api.cesium.com/v1/assets/2/endpoint documents Bing; many tokens accept:
-    // https://tile.googleapis.com is NOT used — stay on Cesium Ion hosts only.
-    if (root) {
-      const base = root.replace(/\/?$/, '');
-      return (x, y, z) =>
-        `${base}/${z}/${x}/${y}.jpeg?access_token=${encodeURIComponent(at)}`;
-    }
-
-    // Last resort: Ion imagery tiles via assets API (may 404 on some accounts — status error then)
-    return (x, y, z) =>
-      `https://api.cesium.com/v1/assets/2/tiles/${z}/${x}/${y}?access_token=${encodeURIComponent(at)}`;
   }
 
   private quadKey(x: number, y: number, z: number): string {
