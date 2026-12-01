@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { loadProp } from './PropModels';
 import {
   MODULES, LRV_WIDTH_M, LRV_HEIGHT_M, LRV_FLOOR_ATR_M, OCS_WIRE_HEIGHT_STREET_M,
 } from './Clearances';
@@ -809,4 +810,66 @@ export function createDieselConsist(kind: 'wcr' | 'cn'): THREE.Group {
     if ((o as THREE.Mesh).isMesh) (o as THREE.Mesh).castShadow = true;
   });
   return g;
+}
+
+/** Per-railway colours for the Blender diesel GLB (plain tribute colours, no marks). */
+export const DIESEL_LIVERY: Record<'wcr' | 'cn', Record<string, number>> = {
+  wcr: { dieselBody: 0x2e5a3c, dieselStripe: 0xe2cf8a, handrail: 0xe2cf8a, coachBand: 0x2e5a3c },
+  cn: { dieselBody: 0xb84a2a, dieselStripe: 0xf2f2f2, handrail: 0xf2f2f2, coachBand: 0xb84a2a, dieselRoof: 0x1d1d1f },
+};
+
+/**
+ * Build the consist from the Blender GLB (public/models/diesel.glb, from
+ * tools/blender/build_diesel.py) with per-railway colours. Falls back to the
+ * code-drawn createDieselConsist() in Node or if the GLB is unavailable.
+ */
+export function dieselConsistFromGltf(scene: THREE.Object3D, kind: 'wcr' | 'cn'): THREE.Group {
+  const loco = scene.getObjectByName('diesel-loco');
+  const coach = scene.getObjectByName('diesel-coach');
+  if (!loco || !coach) throw new Error('diesel GLB missing diesel-loco / diesel-coach');
+  if (!loco.getObjectByName('diesel-cab-interior')) throw new Error('diesel GLB missing cab interior group');
+  const g = new THREE.Group();
+  g.name = `diesel-${kind}`;
+  const livery = DIESEL_LIVERY[kind];
+  const recoloured = new Map<THREE.Material, THREE.Material>();
+  for (const src of [loco, coach]) {
+    const c = src.clone(true);
+    c.position.set(0, 0, 0);
+    c.rotation.set(0, 0, 0);
+    c.scale.set(1, 1, 1);
+    c.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      mesh.castShadow = true;
+      const mat = mesh.material as THREE.MeshStandardMaterial;
+      if (mat && livery[mat.name] !== undefined) {
+        let m2 = recoloured.get(mat);
+        if (!m2) {
+          const cl = mat.clone();
+          cl.color.setHex(livery[mat.name]);
+          recoloured.set(mat, cl);
+          m2 = cl;
+        }
+        mesh.material = m2;
+      } else if (mat && mat.name === 'coachGlass') {
+        // own copy: TrainLights drives its emissive per consist
+        let m2 = recoloured.get(mat);
+        if (!m2) { m2 = mat.clone(); recoloured.set(mat, m2); }
+        mesh.material = m2;
+      }
+    });
+    g.add(c);
+  }
+  return g;
+}
+
+export async function createDieselConsistAsync(kind: 'wcr' | 'cn'): Promise<THREE.Group> {
+  const scene = await loadProp('diesel');
+  if (!scene) return createDieselConsist(kind);
+  try {
+    return dieselConsistFromGltf(scene, kind);
+  } catch (err) {
+    console.warn('[diesel] GLB assembly failed, using code-drawn consist:', err);
+    return createDieselConsist(kind);
+  }
 }

@@ -4,6 +4,12 @@ import type { Track } from './Track';
 import type { RowClassifier } from './Row';
 import type { SignalDef, CrossingDef, SignalAspect } from './Signals';
 import { createBarSignal, updateBarSignal, barAspectFor } from './BarSignals';
+import { propParts } from './PropModels';
+
+/** Root nodes of public/models/ocs.glb, in placement order (tools/blender/build_ocs.py). */
+const OCS_GLB_NODES = ['ocs-mast', 'ocs-base', 'ocs-cap', 'ocs-cantilever'] as const;
+/** Pole-to-contact-wire clamp distance baked into the GLB cantilever (m); scaled to each pole's offset. */
+const OCS_GLB_WIRE_X_M = 4.02;
 import { buildWaysideSigns } from './WaysideSigns';
 import type { CesiumIonImagery } from './CesiumIon';
 import { GroundModel, GRID_M, SLOPE_REACH_M, ROAD_SINK_M, type CorridorTrack } from './Ground';
@@ -417,6 +423,11 @@ export class TerrainSystem {
       const lg = new THREE.BufferGeometry();
       lg.setAttribute('position', new THREE.Float32BufferAttribute(segs, 3));
       g.add(new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: 0x2b2b2b })));
+      // Blender GLB poles (tools/blender/build_ocs.py), instanced; code meshes if not loaded.
+      const ocs = OCS_GLB_NODES.map((n) => propParts('ocs', n));
+      const useGlb = ocs.every((p) => p !== null);
+      const glbMats: THREE.Matrix4[][] = OCS_GLB_NODES.map(() => []);
+      const tmpQ = new THREE.Quaternion(), tmpS = new THREE.Vector3(), tmpP = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
       for (let s = 0; s < track.length; s += OCS_POLE_SPACING_M) {
         const p = track.sample(s);
         const R = p.curvature > 1e-5 ? 1 / p.curvature : 1e6;
@@ -433,15 +444,30 @@ export class TerrainSystem {
         if (!side) continue;
         const wh = wireH(s);
         const poleH = wh + 1.4;
-        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, poleH, 8), this.mastMat);
         const px = p.x + lx * side * off, pz = p.z + lz * side * off;
-        pole.position.set(px, p.y + poleH / 2 - 0.3, pz);
-        g.add(pole);
         const reach = off + 0.5;
-        const arm = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, reach), this.mastMat);
-        arm.position.set(px - lx * side * reach / 2, p.y + railTop + wh + 0.9, pz - lz * side * reach / 2);
-        arm.rotation.y = p.heading + Math.PI / 2;
-        g.add(arm);
+        if (useGlb) {
+          // local +x of the cantilever points from the pole toward the track
+          tmpQ.setFromAxisAngle(up, p.heading + (side > 0 ? Math.PI : 0));
+          const top = p.y - 0.3 + poleH;
+          const gy = this.ground.exactHeight(px, pz);
+          const foot = Math.min(p.y - 0.3, gy); // reach the ground on fills
+          const place = (i: number, y: number, sx: number, sy: number) => {
+            glbMats[i].push(new THREE.Matrix4().compose(tmpP.set(px, y, pz), tmpQ, tmpS.set(sx, sy, 1)));
+          };
+          place(0, foot, 1, top - foot);                           // ocs-mast (unit height)
+          place(1, gy, 1, 1);                                      // ocs-base
+          place(2, top, 1, 1);                                     // ocs-cap
+          place(3, p.y + railTop + wh, off / OCS_GLB_WIRE_X_M, 1); // ocs-cantilever
+        } else {
+          const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, poleH, 8), this.mastMat);
+          pole.position.set(px, p.y + poleH / 2 - 0.3, pz);
+          g.add(pole);
+          const arm = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, reach), this.mastMat);
+          arm.position.set(px - lx * side * reach / 2, p.y + railTop + wh + 0.9, pz - lz * side * reach / 2);
+          arm.rotation.y = p.heading + Math.PI / 2;
+          g.add(arm);
+        }
         // fence post on reserved ROW, outside the pole, unless another line is there
         if (!streetAt(s)) {
           const fo = side * (off + 1.0);
@@ -452,6 +478,21 @@ export class TerrainSystem {
             g.add(post);
           }
         }
+      }
+      if (useGlb) {
+        OCS_GLB_NODES.forEach((_, i) => {
+          const list = glbMats[i];
+          if (!list.length) return;
+          for (const part of ocs[i]!) {
+            const im = new THREE.InstancedMesh(part.geometry, part.material, list.length);
+            im.name = `${OCS_GLB_NODES[i]}-${part.name}`;
+            list.forEach((m, k) => im.setMatrixAt(k, m));
+            im.instanceMatrix.needsUpdate = true;
+            im.computeBoundingSphere();
+            im.castShadow = true;
+            g.add(im);
+          }
+        });
       }
     }
     this.worldExtras.add(g);

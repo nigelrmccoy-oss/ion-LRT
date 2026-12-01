@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { Track } from './Track';
+import { cloneProp } from './PropModels';
 import type { Elevation } from './elevation';
 import { layoutPlatform, nameSignYaws, type OsmPlatform, type PlatformLayout } from './PlatformLayout';
 import {
@@ -118,22 +119,47 @@ export class StationSystem {
       const cx = (e.x + bk.x) / 2, cz = (e.z + bk.z) / 2;
       const yTop = top(e.y);
       const hx = Math.sin(heading), hz = Math.cos(heading);
-      const shelter = new THREE.Mesh(
-        new THREE.BoxGeometry(Math.min(2.8, lay.width), 0.08, 12),
-        new THREE.MeshStandardMaterial({ color: 0x9aa3ad, metalness: 0.6, roughness: 0.3, transparent: true, opacity: 0.7 })
-      );
-      shelter.position.set(cx + ox * 0.2, yTop + 2.85, cz + oz * 0.2);
-      shelter.rotation.y = heading;
-      g.add(shelter);
-      const wall = new THREE.Mesh(
-        new THREE.BoxGeometry(0.25, 3.0, 3.0),
-        new THREE.MeshStandardMaterial({ color: WALL_COLORS[i % WALL_COLORS.length] })
-      );
       const wallIdx = Math.min(lay.back.length - 1, mid + 12);
       const wb = lay.back[wallIdx], we = lay.edge[wallIdx];
-      wall.position.set(wb.x + (we.x - wb.x) * 0.15, top(we.y) + 1.5, wb.z + (we.z - wb.z) * 0.15);
-      wall.rotation.y = track.headingAt(Math.min(track.length - 2, we.s));
-      g.add(wall);
+      const wallX = wb.x + (we.x - wb.x) * 0.15, wallZ = wb.z + (we.z - wb.z) * 0.15;
+      const wallYaw = track.headingAt(Math.min(track.length - 2, we.s));
+      const wallColor = WALL_COLORS[i % WALL_COLORS.length];
+      // Blender shelter + feature wall (tools/blender/build_station.py); code slab/box fallback.
+      const glbShelter = cloneProp('station', 'ion-shelter');
+      const glbWall = cloneProp('station', 'ion-feature-wall');
+      if (glbShelter && glbWall) {
+        // GLB +x faces the back of the platform: flip 180° when the back is on the local −x side
+        const backDot = Math.cos(heading) * ox - Math.sin(heading) * oz;
+        glbShelter.name = 'stationShelter';
+        glbShelter.position.set(cx + ox * 0.2, yTop, cz + oz * 0.2);
+        glbShelter.rotation.y = heading + (backDot < 0 ? Math.PI : 0);
+        g.add(glbShelter);
+        glbWall.name = 'stationFeatureWall';
+        glbWall.position.set(wallX, top(we.y), wallZ);
+        glbWall.rotation.y = wallYaw;
+        const wallMat = new THREE.MeshStandardMaterial({ color: wallColor, roughness: 0.75 });
+        wallMat.name = 'featureWall';
+        glbWall.traverse((o) => {
+          const m = o as THREE.Mesh;
+          if (m.isMesh && (m.material as THREE.Material).name === 'featureWall') m.material = wallMat;
+        });
+        g.add(glbWall);
+      } else {
+        const shelter = new THREE.Mesh(
+          new THREE.BoxGeometry(Math.min(2.8, lay.width), 0.08, 12),
+          new THREE.MeshStandardMaterial({ color: 0x9aa3ad, metalness: 0.6, roughness: 0.3, transparent: true, opacity: 0.7 })
+        );
+        shelter.position.set(cx + ox * 0.2, yTop + 2.85, cz + oz * 0.2);
+        shelter.rotation.y = heading;
+        g.add(shelter);
+        const wall = new THREE.Mesh(
+          new THREE.BoxGeometry(0.25, 3.0, 3.0),
+          new THREE.MeshStandardMaterial({ color: wallColor })
+        );
+        wall.position.set(wallX, top(we.y) + 1.5, wallZ);
+        wall.rotation.y = wallYaw;
+        g.add(wall);
+      }
       const canvas = document.createElement('canvas');
       canvas.width = 256; canvas.height = 64;
       const ctx = canvas.getContext('2d')!;

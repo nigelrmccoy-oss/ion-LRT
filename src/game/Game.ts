@@ -6,7 +6,8 @@ import { WeatherFX } from './WeatherFX';
 import { Input } from './Input';
 import { AudioEngine } from './AudioEngine';
 import { DoorCycle } from './DoorCycle';
-import { createFlexityArticulatedAsync, createDieselConsist, type ArticulatedLRV } from './Vehicles';
+import { createFlexityArticulatedAsync, createDieselConsistAsync, type ArticulatedLRV } from './Vehicles';
+import { loadAllProps } from './PropModels';
 import { poseConsist, superelevationFor, buildCantProfile, type ConsistPose } from './Articulation';
 import { TRUCK_FROM_NOSE_M, LRV_LENGTH_M } from './Clearances';
 import { DIESEL_CAB_EYE, DIESEL_CONSIST_FRONT_M, DIESEL_CONSIST_REAR_M } from './Vehicles';
@@ -193,6 +194,8 @@ export class Game {
     await this.signals.load();
     this.signals.redViolations = 0;
 
+    // Blender prop GLBs (diesel, OCS poles, station shelters); builders fall back to code meshes.
+    await loadAllProps();
     this.terrain = new TerrainSystem(this.elev);
     this.terrain.setIonImagery(this.ion);
     await this.terrain.loadScenery();
@@ -299,7 +302,7 @@ export class Game {
       this.train = this.lrv.group;
     } else {
       this.lrv = null;
-      this.train = createDieselConsist(opts.route === 'elmira' ? 'wcr' : 'cn');
+      this.train = await createDieselConsistAsync(opts.route === 'elmira' ? 'wcr' : 'cn');
     }
     this.scene.add(this.train);
     const stopsList = route.stations;
@@ -787,6 +790,8 @@ export class Game {
       }
       return;
     }
+    // Diesel GLB: hide the windscreen panes and cab interior in cab view (CabCamera).
+    setCabCameraMeshVisibility(this.train, this.camMode === 0);
     if (this.camMode === 0) {
       // Driver's eye in the loco cab window (model-local, forward = +z), see Vehicles.DIESEL_CAB_EYE.
       // v1.4.0 put the eye 7.5 m *behind* the reference inside the long hood → solid colour.

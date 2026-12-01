@@ -972,6 +972,8 @@ async function main() {
     await haywireTests(assert);
     const { cabWindowTests } = await import('./stress-cab-window.mjs');
     await cabWindowTests(assert);
+    const { blenderAssetTests } = await import('./stress-blender-assets.mjs');
+    await blenderAssetTests(assert);
   }
 
   const failed = results.filter((r) => !r.ok);
